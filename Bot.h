@@ -14,6 +14,8 @@ public:
     float timer = 0.0f;
     bool isActive = false;   // false until the initial delay has passed
     bool isChasing = false;  // true while the bot has the player in range
+    bool isLured = false;    // true while heading for a decoy
+    float frozenTimer = 0.0f; // > 0 while disabled by an EMP
 
     float initialDelay;
     float moveInterval;
@@ -23,15 +25,32 @@ public:
         : currentNode(startNode), initialDelay(delay), moveInterval(interval), detectionRange(range) {}
 
     // Returns true ONLY on the frame the bot takes a step.
+    // `lureNode` is an active decoy (or nullptr); reachable decoys override everything else.
     // `justSpotted` is set when the bot switches from patrolling to chasing.
-    bool update(Node* playerNode, const std::vector<Node*>& allNodes, float deltaTime, bool& justSpotted) {
+    bool update(Node* playerNode, Node* lureNode, const std::vector<Node*>& allNodes, float deltaTime, bool& justSpotted) {
         justSpotted = false;
+
+        if (frozenTimer > 0.0f) {
+            frozenTimer -= deltaTime;
+            if (frozenTimer < 0.0f) frozenTimer = 0.0f;
+            return false;
+        }
+
         timer += deltaTime;
 
         float wait = isActive ? moveInterval : initialDelay;
         if (timer < wait) return false;
         timer -= wait;
         isActive = true;
+
+        isLured = false;
+        if (lureNode && lureNode != currentNode &&
+            getGraphDistance(currentNode, lureNode, allNodes) < 99999) {
+            isLured = true;
+            isChasing = false;
+            stepToward(lureNode, allNodes);
+            return true;
+        }
 
         int dist = getGraphDistance(currentNode, playerNode, allNodes);
         if (!isChasing && dist <= detectionRange) {
@@ -41,10 +60,20 @@ public:
             isChasing = false; // Lost track of the player
         }
 
-        if (isChasing) stepTowardPlayer(playerNode, allNodes);
+        if (isChasing) stepToward(playerNode, allNodes);
         else patrol();
         return true;
     }
+
+    // EMP hit: the bot stops for `seconds` and forgets where the player was
+    void freeze(float seconds) {
+        frozenTimer = seconds;
+        isChasing = false;
+        isLured = false;
+        timer = 0.0f;
+    }
+
+    bool isFrozen() const { return frozenTimer > 0.0f; }
 
     float timeUntilMove() const {
         float t = (isActive ? moveInterval : initialDelay) - timer;
@@ -71,7 +100,7 @@ private:
         if (!options.empty()) moveTo(options[rand() % options.size()]);
     }
 
-    void stepTowardPlayer(Node* playerNode, const std::vector<Node*>& allNodes) {
+    void stepToward(Node* playerNode, const std::vector<Node*>& allNodes) {
         if (!currentNode || !playerNode) return;
         if (currentNode == playerNode) return;
 

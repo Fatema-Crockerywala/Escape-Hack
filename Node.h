@@ -18,4 +18,6 @@ struct Node {
     bool hasFirewall = false;
     bool hasCredentials = false;
     std::vector<Edge*> neighbors;
+    float hackTime = 0.5f;  // Seconds needed to break into this node
+    bool hasCache = false;  // Data Cache: grants a tool charge when hacked
 };
