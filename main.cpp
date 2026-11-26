@@ -126,11 +126,14 @@ int main() {
                         if (playerMoved) {
                             for (auto& bot : bots) {
                                 if (network->playerNode == bot.currentNode) {
+                                    // Walking into the bot is a loss, even on the Exit Node
                                     network->gameOver = true;
+                                    network->gameWon = false;
                                     network->consoleLog = "CRITICAL ERROR: Walked into Antivirus!";
                                 }
                             }
                         }
+                        break; // One click selects at most one node
                     }
                 }
             }

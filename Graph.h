@@ -42,13 +42,14 @@ public:
 
         for (Edge* edge : playerNode->neighbors) {
             if (edge->target == targetNode) {
+                bool bypassedFirewall = false;
                 if (edge->locked) {
                     if (hasCredentialsCollected) {
                         edge->locked = false;
                         for (Edge* revEdge : targetNode->neighbors) {
                             if (revEdge->target == playerNode) revEdge->locked = false;
                         }
-                        consoleLog = "SUCCESS: Firewall bypassed using credentials!";
+                        bypassedFirewall = true;
                     } else {
                         consoleLog = "ACCESS DENIED: Firewall locked! Credentials required.";
                         return false; 
@@ -57,7 +58,9 @@ public:
 
                 playerNode = targetNode;
                 playerNode->hacked = true;
-                consoleLog = "Hacked node: " + playerNode->name;
+                consoleLog = bypassedFirewall
+                    ? "SUCCESS: Firewall bypassed using credentials! Hacked node: " + playerNode->name
+                    : "Hacked node: " + playerNode->name;
 
                 if (playerNode->hasCredentials) {
                     hasCredentialsCollected = true;
