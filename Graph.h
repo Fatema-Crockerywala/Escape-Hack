@@ -10,7 +10,7 @@ public:
     bool hasCredentialsCollected = false;
     bool gameOver = false;
     bool gameWon = false;
-    std::string consoleLog = "SYSTEM INITIALIZED: Turn-based mode active.";
+    std::string consoleLog = "SYSTEM INITIALIZED.";
 
     void addNode(int id, std::string name, Vector2 pos, bool firewall = false, bool credentials = false) {
         Node* node = new Node{id, name, pos, false, firewall, credentials, {}};
@@ -24,7 +24,10 @@ public:
     void addEdge(int id1, int id2, bool locked = false) {
         Node* n1 = getNode(id1);
         Node* n2 = getNode(id2);
-        if (n1 && n2) {
+        if (n1 && n2 && n1 != n2) {
+            for (Edge* e : n1->neighbors) {
+                if (e->target == n2) return; // Already connected
+            }
             n1->neighbors.push_back(new Edge{n2, locked});
             n2->neighbors.push_back(new Edge{n1, locked});
         }
@@ -73,8 +76,11 @@ public:
                     consoleLog = "ESCAPE COMPLETE: Mission successful!";
                 }
 
-                return true; 
+                return true;
             }
+        }
+        if (targetNode != playerNode) {
+            consoleLog = "NO ROUTE: That node isn't connected to your position.";
         }
         return false;
     }

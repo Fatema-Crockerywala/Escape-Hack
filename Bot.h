@@ -2,45 +2,75 @@
 #include "Node.h"
 #include <vector>
 #include <queue>
+#include <cstdlib>
 
+// An antivirus bot that patrols the network at random until the player comes
+// within `detectionRange` hops, then hunts them down along the shortest path.
 class AntivirusBot {
 public:
     Node* currentNode = nullptr;
-    
-    // Timer variables
+    Node* previousNode = nullptr;
+
     float timer = 0.0f;
-    bool isActive = false;
-    float initialDelay = 1.0f; // Only 1 second before it wakes up!
-    float moveInterval = 1.0f; // Bot steps every 1 second!
+    bool isActive = false;   // false until the initial delay has passed
+    bool isChasing = false;  // true while the bot has the player in range
 
-    AntivirusBot(Node* startNode) {
-        currentNode = startNode;
-    }
+    float initialDelay;
+    float moveInterval;
+    int detectionRange;
 
-    // Returns true ONLY on the exact frame the bot takes a step
-    bool update(Node* playerNode, const std::vector<Node*>& allNodes, float deltaTime) {
+    AntivirusBot(Node* startNode, float interval, int range, float delay = 2.0f)
+        : currentNode(startNode), initialDelay(delay), moveInterval(interval), detectionRange(range) {}
+
+    // Returns true ONLY on the frame the bot takes a step.
+    // `justSpotted` is set when the bot switches from patrolling to chasing.
+    bool update(Node* playerNode, const std::vector<Node*>& allNodes, float deltaTime, bool& justSpotted) {
+        justSpotted = false;
         timer += deltaTime;
 
-        if (!isActive) {
-            // Initial 1-second countdown
-            if (timer >= initialDelay) {
-                isActive = true;
-                timer = 0.0f; 
-                stepTowardPlayer(playerNode, allNodes);
-                return true;
-            }
-        } else {
-            // Recurring fast countdown
-            if (timer >= moveInterval) {
-                timer -= moveInterval; 
-                stepTowardPlayer(playerNode, allNodes);
-                return true;
-            }
+        float wait = isActive ? moveInterval : initialDelay;
+        if (timer < wait) return false;
+        timer -= wait;
+        isActive = true;
+
+        int dist = getGraphDistance(currentNode, playerNode, allNodes);
+        if (!isChasing && dist <= detectionRange) {
+            isChasing = true;
+            justSpotted = true;
+        } else if (isChasing && dist > detectionRange + 1) {
+            isChasing = false; // Lost track of the player
         }
-        return false;
+
+        if (isChasing) stepTowardPlayer(playerNode, allNodes);
+        else patrol();
+        return true;
+    }
+
+    float timeUntilMove() const {
+        float t = (isActive ? moveInterval : initialDelay) - timer;
+        return t < 0.0f ? 0.0f : t;
     }
 
 private:
+    void moveTo(Node* next) {
+        previousNode = currentNode;
+        currentNode = next;
+    }
+
+    // Wander to a random unlocked neighbour, avoiding doubling back unless stuck.
+    void patrol() {
+        std::vector<Node*> options;
+        for (Edge* edge : currentNode->neighbors) {
+            if (!edge->locked && edge->target != previousNode) options.push_back(edge->target);
+        }
+        if (options.empty()) {
+            for (Edge* edge : currentNode->neighbors) {
+                if (!edge->locked) options.push_back(edge->target);
+            }
+        }
+        if (!options.empty()) moveTo(options[rand() % options.size()]);
+    }
+
     void stepTowardPlayer(Node* playerNode, const std::vector<Node*>& allNodes) {
         if (!currentNode || !playerNode) return;
         if (currentNode == playerNode) return;
@@ -58,9 +88,7 @@ private:
             }
         }
 
-        if (bestNeighbor) {
-            currentNode = bestNeighbor;
-        }
+        if (bestNeighbor) moveTo(bestNeighbor);
     }
 
     int getGraphDistance(Node* start, Node* target, const std::vector<Node*>& allNodes) {
