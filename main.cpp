@@ -9,6 +9,7 @@
 #include "Node.h"
 #include "Graph.h"
 #include "Bot.h"
+#include "Sounds.h"
 
 const int SCREEN_W = 1320;   // Game layout size (all positions use these coordinates)
 const int SCREEN_H = 880;
@@ -282,6 +283,39 @@ void InitGame(NetworkGraph*& network, std::vector<AntivirusBot>& bots, int level
         "Level %d: Pick up the key, unlock the firewall, then reach the exit. Avoid the bots!", level);
 }
 
+enum class GameScreen { Menu, HowTo, Playing };
+
+// A clickable rounded button (immediate mode). Returns true on the frame it is clicked.
+bool DrawButton(Rectangle r, const std::string& text, Vector2 mouse, bool primary) {
+    bool hover = CheckCollisionPointRec(mouse, r);
+    Color fill = primary ? (hover ? COL_ACCENT : Fade(COL_ACCENT, 0.85f)) : (hover ? COL_PANEL_EDGE : COL_PANEL);
+    Color textColor = primary ? COL_BG_BOTTOM : (hover ? WHITE : COL_TEXT);
+    if (hover) DrawRectangleRounded({r.x - 5, r.y - 5, r.width + 10, r.height + 10}, 0.5f, 10, Fade(COL_ACCENT, 0.15f));
+    DrawRectangleRounded(r, 0.45f, 10, fill);
+    DrawRectangleRoundedLinesEx(r, 0.45f, 10, 1.5f, primary ? COL_ACCENT : COL_PANEL_EDGE);
+    DrawUICentered(text, r.x + r.width / 2, r.y + r.height / 2 - 13, 22, textColor, true);
+    return hover && IsMouseButtonReleased(MOUSE_BUTTON_LEFT);
+}
+
+// Row of coloured dots explaining what each colour means
+void DrawLegend(float y) {
+    struct LegendItem { Color color; const char* text; bool ring; };
+    LegendItem legend[] = {
+        {COL_PLAYER, "You", false}, {COL_ACCENT, "Can move here", true}, {COL_VISITED_EDGE, "Visited", false},
+        {COL_KEY, "Key", false}, {COL_FIREWALL, "Firewall / locked", false}, {COL_EXIT, "Exit", false},
+        {COL_CACHE, "Data Cache (+1 tool)", false}, {COL_BOT_PATROL, "Bot", false}, {COL_BOT_CHASE, "Bot chasing you", false},
+    };
+    float legendW = 0;
+    for (auto& item : legend) legendW += 22 + MeasureUI(item.text, 13).x + 22;
+    float lx = SCREEN_W / 2.0f - legendW / 2;
+    for (auto& item : legend) {
+        if (item.ring) DrawRing({lx + 7, y + 9}, 4.5f, 7.0f, 0, 360, 24, item.color);
+        else DrawCircleV({lx + 7, y + 9}, 6.5f, item.color);
+        DrawUI(item.text, lx + 20, y, 13, COL_MUTED);
+        lx += 22 + MeasureUI(item.text, 13).x + 22;
+    }
+}
+
 int main() {
     // Seed the random number generator so it's different every single launch
     srand(time(NULL));
@@ -291,6 +325,11 @@ int main() {
     SetTraceLogLevel(LOG_WARNING); // Only print real problems to the terminal
     InitWindow(SCREEN_W, SCREEN_H, "Hacker Escape");
     SetTargetFPS(60);
+    SetExitKey(KEY_NULL); // Esc opens the menu instead of closing the game
+
+    InitAudioDevice();
+    GameSounds sfx;
+    sfx.load();
 
     fontRegular = LoadGameFont("Poppins-Regular.ttf");
     fontBold = LoadGameFont("Poppins-SemiBold.ttf");
@@ -312,6 +351,10 @@ int main() {
         SetWindowPosition((GetMonitorWidth(monitor) - w) / 2, (GetMonitorHeight(monitor) - h) / 2);
     }
 
+    GameScreen screen = GameScreen::Menu;
+    bool runInProgress = false; // A game was started and can be resumed from the menu
+    bool quitRequested = false;
+
     int level = 1;
     int bestLevel = LoadBestLevel();
 
@@ -326,6 +369,18 @@ int main() {
     float decoyTimer = 0.0f;
     float empEffect = 0.0f;      // Visual pulse after firing an EMP
 
+    // Smooth movement for the player token
+    const float PLAYER_ANIM_TIME = 0.18f;
+    Vector2 playerFrom = {0, 0};
+    float playerAnimT = 1.0f;
+
+    auto resetLevelState = [&]() {
+        decoyNode = nullptr;
+        decoyTimer = 0.0f;
+        empEffect = 0.0f;
+        playerAnimT = 1.0f;
+    };
+
     auto startLevel = [&](bool advance) {
         if (advance) {
             level++;
@@ -336,12 +391,19 @@ int main() {
             decoyCharges = levelStartDecoy;
         }
         InitGame(network, bots, level);
-        decoyNode = nullptr;
-        decoyTimer = 0.0f;
-        empEffect = 0.0f;
+        resetLevelState();
     };
 
-    InitGame(network, bots, level);
+    auto newGame = [&]() {
+        level = 1;
+        empCharges = decoyCharges = levelStartEmp = levelStartDecoy = 1;
+        InitGame(network, bots, level);
+        resetLevelState();
+        runInProgress = true;
+        screen = GameScreen::Playing;
+    };
+
+    InitGame(network, bots, level); // Shown behind the start menu
 
     auto nodeAt = [&](Vector2 p) -> Node* {
         for (Node* node : network->nodes) {
@@ -350,7 +412,14 @@ int main() {
         return nullptr;
     };
 
-    while (!WindowShouldClose()) {
+    auto playerDrawPos = [&]() -> Vector2 {
+        float t = playerAnimT;
+        float e = t * t * (3.0f - 2.0f * t);
+        Vector2 to = network->playerNode->position;
+        return {playerFrom.x + (to.x - playerFrom.x) * e, playerFrom.y + (to.y - playerFrom.y) * e};
+    };
+
+    while (!WindowShouldClose() && !quitRequested) {
         float deltaTime = GetFrameTime();
 
         // Letterbox the canvas into the window and map the mouse back to game coordinates
@@ -362,131 +431,189 @@ int main() {
         Vector2 mousePos = GetMousePosition();
 
         if (IsKeyPressed(KEY_F11)) ToggleFullscreen();
-        if (IsKeyPressed(KEY_R)) startLevel(false); // New random map, same level
-        if (network->gameWon && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))) startLevel(true);
+        if (IsKeyPressed(KEY_M)) sfx.muted = !sfx.muted;
 
-        if (!network->gameOver && !network->gameWon) {
-
-            // --- Left click: move to a connected node ---
-            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                Node* clicked = nodeAt(mousePos);
-                if (clicked && clicked != network->playerNode) {
-                    MoveCheck check = network->checkMove(clicked);
-                    if (check == MoveCheck::NotConnected) {
-                        network->consoleLog = "You can only move to the glowing nodes - they are connected to yours.";
-                    } else if (check == MoveCheck::LockedNoKey) {
-                        network->consoleLog = "This connection is locked. Find the Key Server first.";
-                    } else if (network->movePlayer(clicked)) {
-                        if (clicked->hasCache) {
-                            clicked->hasCache = false;
-                            bool giveEmp = (rand() % 2 == 0);
-                            if (empCharges >= MAX_CHARGES) giveEmp = false;
-                            if (decoyCharges >= MAX_CHARGES) giveEmp = true;
-                            if (empCharges >= MAX_CHARGES && decoyCharges >= MAX_CHARGES) {
-                                network->consoleLog = "Data Cache found, but your tools are already full.";
-                            } else if (giveEmp) {
-                                empCharges++;
-                                network->consoleLog = "Data Cache found: +1 EMP!";
-                            } else {
-                                decoyCharges++;
-                                network->consoleLog = "Data Cache found: +1 Decoy!";
-                            }
-                        }
-                        for (auto& bot : bots) {
-                            if (network->playerNode == bot.currentNode) {
-                                // Walking into the bot is a loss, even on the Exit Node
-                                network->gameOver = true;
-                                network->gameWon = false;
-                                network->consoleLog = "You moved onto a bot and got caught.";
-                            }
-                        }
-                        if (network->gameWon && level > bestLevel) {
-                            bestLevel = level;
-                            SaveBestLevel(bestLevel);
-                        }
-                    }
-                }
+        // ===================== UPDATE =====================
+        if (screen == GameScreen::Menu) {
+            if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE)) {
+                sfx.play(sfx.click);
+                if (runInProgress) screen = GameScreen::Playing;
+                else newGame();
+            } else if (IsKeyPressed(KEY_ESCAPE)) {
+                quitRequested = true;
             }
-
-            // --- Right click: place a decoy ---
-            if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
-                Node* clicked = nodeAt(mousePos);
-                if (clicked) {
-                    if (decoyCharges <= 0) {
-                        network->consoleLog = "No decoys left. Visit a Data Cache to get more.";
-                    } else if (clicked == network->playerNode) {
-                        network->consoleLog = "Place the decoy on a different node, away from you.";
-                    } else {
-                        decoyCharges--;
-                        decoyNode = clicked;
-                        decoyTimer = DECOY_DURATION;
-                        for (auto& bot : bots) bot.isLured = false;
-                        network->consoleLog = TextFormat("Decoy placed on %s. Bots will go after it for %d seconds.",
-                                                         clicked->name.c_str(), (int)DECOY_DURATION);
-                    }
-                }
+        } else if (screen == GameScreen::HowTo) {
+            if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE)) {
+                sfx.play(sfx.click);
+                screen = GameScreen::Menu;
             }
+        } else if (IsKeyPressed(KEY_ESCAPE)) {
+            sfx.play(sfx.click);
+            screen = GameScreen::Menu; // Pauses the game
+        } else {
+            if (IsKeyPressed(KEY_R)) startLevel(false); // New random map, same level
+            if (network->gameWon && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))) startLevel(true);
 
-            // --- E: fire an EMP that freezes nearby bots ---
-            if (IsKeyPressed(KEY_E)) {
-                if (empCharges <= 0) {
-                    network->consoleLog = "No EMPs left. Visit a Data Cache to get more.";
-                } else {
-                    std::vector<int> dist = network->hopDistances(network->playerNode);
-                    int hit = 0;
-                    for (auto& bot : bots) {
-                        int d = dist[bot.currentNode->id];
-                        if (d >= 0 && d <= EMP_RANGE) {
-                            bot.freeze(EMP_DURATION);
-                            hit++;
-                        }
-                    }
-                    if (hit > 0) {
-                        empCharges--;
-                        empEffect = 0.6f;
-                        network->consoleLog = TextFormat("EMP fired! %d bot%s frozen for %d seconds.",
-                                                         hit, hit == 1 ? "" : "s", (int)EMP_DURATION);
-                    } else {
-                        network->consoleLog = TextFormat("No bots within %d steps of you. EMP not used.", EMP_RANGE);
-                    }
-                }
-            }
-
-            // --- Bots ---
             if (!network->gameOver && !network->gameWon) {
-                for (auto& bot : bots) {
-                    bool justSpotted = false;
-                    bool botMoved = bot.update(network->playerNode, decoyNode, network->nodes, deltaTime, justSpotted);
-                    if (justSpotted) {
-                        network->consoleLog = "A bot has spotted you! Get away, or press E to fire an EMP.";
-                    }
-                    if (botMoved && bot.currentNode == network->playerNode) {
-                        network->gameOver = true;
-                        network->consoleLog = "A bot caught you.";
+
+                // --- Left click: move to a connected node ---
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    Node* clicked = nodeAt(mousePos);
+                    if (clicked && clicked != network->playerNode) {
+                        MoveCheck check = network->checkMove(clicked);
+                        if (check == MoveCheck::NotConnected) {
+                            network->consoleLog = "You can only move to the glowing nodes - they are connected to yours.";
+                            sfx.play(sfx.invalid);
+                        } else if (check == MoveCheck::LockedNoKey) {
+                            network->consoleLog = "This connection is locked. Find the Key Server first.";
+                            sfx.play(sfx.invalid);
+                        } else {
+                            bool wasLocked = false;
+                            for (Edge* e : network->playerNode->neighbors) if (e->target == clicked) wasLocked = e->locked;
+                            bool hadKey = network->hasCredentialsCollected;
+                            Vector2 from = playerDrawPos();
+
+                            if (network->movePlayer(clicked)) {
+                                playerFrom = from;
+                                playerAnimT = 0.0f;
+                                const Sound* sound = &sfx.move;
+                                if (wasLocked) sound = &sfx.unlock;
+                                if (!hadKey && network->hasCredentialsCollected) sound = &sfx.key;
+
+                                if (clicked->hasCache) {
+                                    clicked->hasCache = false;
+                                    bool giveEmp = (rand() % 2 == 0);
+                                    if (empCharges >= MAX_CHARGES) giveEmp = false;
+                                    if (decoyCharges >= MAX_CHARGES) giveEmp = true;
+                                    if (empCharges >= MAX_CHARGES && decoyCharges >= MAX_CHARGES) {
+                                        network->consoleLog = "Data Cache found, but your tools are already full.";
+                                    } else if (giveEmp) {
+                                        empCharges++;
+                                        network->consoleLog = "Data Cache found: +1 EMP!";
+                                        sound = &sfx.cache;
+                                    } else {
+                                        decoyCharges++;
+                                        network->consoleLog = "Data Cache found: +1 Decoy!";
+                                        sound = &sfx.cache;
+                                    }
+                                }
+                                for (auto& bot : bots) {
+                                    if (network->playerNode == bot.currentNode) {
+                                        // Walking into the bot is a loss, even on the Exit Node
+                                        network->gameOver = true;
+                                        network->gameWon = false;
+                                        network->consoleLog = "You moved onto a bot and got caught.";
+                                    }
+                                }
+                                if (network->gameOver) sound = &sfx.caught;
+                                else if (network->gameWon) sound = &sfx.win;
+                                sfx.play(*sound);
+
+                                if (network->gameWon && level > bestLevel) {
+                                    bestLevel = level;
+                                    SaveBestLevel(bestLevel);
+                                }
+                            }
+                        }
                     }
                 }
-            }
 
-            // --- Decoy lifetime: expires, or is destroyed when a bot reaches it ---
-            if (decoyNode) {
-                decoyTimer -= deltaTime;
-                bool reached = false;
-                for (auto& bot : bots) if (bot.currentNode == decoyNode) reached = true;
-                if (reached || decoyTimer <= 0.0f) {
-                    if (reached && !network->gameOver) network->consoleLog = "A bot reached your decoy and destroyed it.";
-                    decoyNode = nullptr;
-                    for (auto& bot : bots) bot.isLured = false;
+                // --- Right click: place a decoy ---
+                if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+                    Node* clicked = nodeAt(mousePos);
+                    if (clicked) {
+                        if (decoyCharges <= 0) {
+                            network->consoleLog = "No decoys left. Visit a Data Cache to get more.";
+                            sfx.play(sfx.invalid);
+                        } else if (clicked == network->playerNode) {
+                            network->consoleLog = "Place the decoy on a different node, away from you.";
+                            sfx.play(sfx.invalid);
+                        } else {
+                            decoyCharges--;
+                            decoyNode = clicked;
+                            decoyTimer = DECOY_DURATION;
+                            for (auto& bot : bots) bot.isLured = false;
+                            network->consoleLog = TextFormat("Decoy placed on %s. Bots will go after it for %d seconds.",
+                                                             clicked->name.c_str(), (int)DECOY_DURATION);
+                            sfx.play(sfx.decoy);
+                        }
+                    }
                 }
+
+                // --- E: fire an EMP that freezes nearby bots ---
+                if (IsKeyPressed(KEY_E)) {
+                    if (empCharges <= 0) {
+                        network->consoleLog = "No EMPs left. Visit a Data Cache to get more.";
+                        sfx.play(sfx.invalid);
+                    } else {
+                        std::vector<int> dist = network->hopDistances(network->playerNode);
+                        int hit = 0;
+                        for (auto& bot : bots) {
+                            int d = dist[bot.currentNode->id];
+                            if (d >= 0 && d <= EMP_RANGE) {
+                                bot.freeze(EMP_DURATION);
+                                hit++;
+                            }
+                        }
+                        if (hit > 0) {
+                            empCharges--;
+                            empEffect = 0.6f;
+                            network->consoleLog = TextFormat("EMP fired! %d bot%s frozen for %d seconds.",
+                                                             hit, hit == 1 ? "" : "s", (int)EMP_DURATION);
+                            sfx.play(sfx.emp);
+                        } else {
+                            network->consoleLog = TextFormat("No bots within %d steps of you. EMP not used.", EMP_RANGE);
+                            sfx.play(sfx.invalid);
+                        }
+                    }
+                }
+
+                // --- Bots ---
+                if (!network->gameOver && !network->gameWon) {
+                    for (auto& bot : bots) {
+                        bool justSpotted = false;
+                        bool botMoved = bot.update(network->playerNode, decoyNode, network->nodes, deltaTime, justSpotted);
+                        if (justSpotted) {
+                            network->consoleLog = "A bot has spotted you! Get away, or press E to fire an EMP.";
+                            sfx.play(sfx.spotted);
+                        }
+                        if (botMoved && bot.currentNode == network->playerNode && !network->gameOver) {
+                            network->gameOver = true;
+                            network->consoleLog = "A bot caught you.";
+                            sfx.play(sfx.caught);
+                        }
+                    }
+                }
+
+                // --- Decoy lifetime: expires, or is destroyed when a bot reaches it ---
+                if (decoyNode) {
+                    decoyTimer -= deltaTime;
+                    bool reached = false;
+                    for (auto& bot : bots) if (bot.currentNode == decoyNode) reached = true;
+                    if (reached || decoyTimer <= 0.0f) {
+                        if (reached && !network->gameOver) network->consoleLog = "A bot reached your decoy and destroyed it.";
+                        decoyNode = nullptr;
+                        for (auto& bot : bots) bot.isLured = false;
+                    }
+                }
+
+                if (empEffect > 0.0f) empEffect -= deltaTime;
             }
 
-            if (empEffect > 0.0f) empEffect -= deltaTime;
+            // Smooth movement animations
+            playerAnimT = std::min(1.0f, playerAnimT + deltaTime / PLAYER_ANIM_TIME);
+            for (auto& bot : bots) bot.tickAnimation(deltaTime);
         }
 
         bool playing = !network->gameOver && !network->gameWon;
+        bool interactive = screen == GameScreen::Playing && playing;
         bool detected = false;
         for (auto& bot : bots) if (bot.isChasing) detected = true;
 
-        // --- RENDER GRAPHICS (onto the high-resolution canvas, in game coordinates) ---
+        // Menu buttons are drawn and clicked during rendering; their actions run after the frame
+        enum class MenuAction { None, Play, Resume, NewGame, HowTo, ToggleSound, Quit, Back } menuAction = MenuAction::None;
+
+        // ===================== RENDER (onto the high-resolution canvas, in game coordinates) =====================
         BeginTextureMode(canvas);
         ClearBackground(COL_BG_BOTTOM);
         BeginMode2D(canvasCamera);
@@ -497,28 +624,27 @@ int main() {
         for (int y = 20; y < SCREEN_H; y += 40) DrawLineV({0, (float)y}, {(float)SCREEN_W, (float)y}, COL_GRID);
 
         float pulse = 0.55f + 0.45f * sinf((float)GetTime() * 5.0f);
+        Vector2 playerPos = playerDrawPos();
 
         // Edges: faint in the background, bright for the moves available to you right now
         for (Node* node : network->nodes) {
             for (Edge* edge : node->neighbors) {
                 if (node->id > edge->target->id) continue; // Each connection is stored twice; draw it once
-                bool touchesPlayer = playing && (node == network->playerNode || edge->target == network->playerNode);
+                bool touchesPlayer = interactive && (node == network->playerNode || edge->target == network->playerNode);
                 if (touchesPlayer) continue; // Drawn on top below
                 Color lineColor = edge->locked ? Fade(COL_FIREWALL, 0.35f) : COL_EDGE;
                 DrawLineEx(node->position, edge->target->position, 2.5f, lineColor);
             }
         }
-        if (playing) {
+        if (interactive) {
             for (Edge* edge : network->playerNode->neighbors) {
                 Color lineColor = COL_ACCENT;
                 if (edge->locked) lineColor = network->hasCredentialsCollected ? COL_KEY : COL_FIREWALL;
                 DrawLineEx(network->playerNode->position, edge->target->position, 7.0f, Fade(lineColor, 0.18f));
                 DrawLineEx(network->playerNode->position, edge->target->position, 3.5f, lineColor);
             }
-        }
 
-        // Glowing rings on the nodes the player can move to
-        if (playing) {
+            // Glowing rings on the nodes the player can move to
             for (Edge* edge : network->playerNode->neighbors) {
                 Node* t = edge->target;
                 Color ring = COL_ACCENT;
@@ -532,21 +658,20 @@ int main() {
         // EMP shockwave
         if (empEffect > 0.0f) {
             float t = 1.0f - empEffect / 0.6f;
-            DrawRing(network->playerNode->position, 30 + t * 220, 38 + t * 220, 0, 360, 72, Fade(COL_BOT_FROZEN, 1.0f - t));
+            DrawRing(playerPos, 30 + t * 220, 38 + t * 220, 0, 360, 72, Fade(COL_BOT_FROZEN, 1.0f - t));
         }
 
         // Nodes
         for (Node* node : network->nodes) {
             Color fill = COL_NODE, border = COL_NODE_EDGE;
-            if (node == network->playerNode) { fill = COL_PLAYER; border = WHITE; }
+            if (node == network->playerNode) { fill = COL_VISITED; border = COL_PLAYER; }
             else if (node->hasFirewall) { fill = COL_FIREWALL_BG; border = COL_FIREWALL; }
             else if (node->name == "Exit Node") { fill = COL_EXIT_BG; border = COL_EXIT; }
             else if (node->hasCredentials) { fill = COL_NODE; border = COL_KEY; }
             else if (node->hasCache) { fill = COL_CACHE_BG; border = COL_CACHE; }
             else if (node->hacked) { fill = COL_VISITED; border = COL_VISITED_EDGE; }
 
-            if (node == network->playerNode) DrawGlow(node->position, 28.0f, COL_PLAYER, 1.0f);
-            else if (node->name == "Exit Node") DrawGlow(node->position, 28.0f, COL_EXIT, 0.8f);
+            if (node->name == "Exit Node") DrawGlow(node->position, 28.0f, COL_EXIT, 0.8f);
 
             DrawCircleV(node->position, 28, fill);
             DrawRing(node->position, 26.0f, 29.0f, 0, 360, 48, border);
@@ -557,9 +682,7 @@ int main() {
             DrawRectangleRounded(labelBox, 0.5f, 6, Fade(COL_BG_BOTTOM, 0.85f));
             DrawUI(node->name, node->position.x - labelDim.x / 2, node->position.y + 34, labelSize, COL_TEXT);
 
-            if (node == network->playerNode) {
-                DrawUICentered("YOU", node->position.x, node->position.y - 10, 15, COL_BG_BOTTOM, true);
-            } else if (node->hasCredentials) {
+            if (node->hasCredentials) {
                 DrawUICentered("KEY", node->position.x, node->position.y - 11, 16, COL_KEY, true);
             } else if (node->hasCache) {
                 DrawUICentered("+1", node->position.x, node->position.y - 11, 16, COL_CACHE, true);
@@ -569,11 +692,16 @@ int main() {
         }
 
         // Decoy marker
-        if (decoyNode && playing) {
+        if (decoyNode && interactive) {
             DrawRing(decoyNode->position, 42.0f, 46.0f, 0, 360, 48, Fade(COL_DECOY, pulse));
-            // Tag sits to the right of the node so it never covers the name of the node above
             DrawTag(TextFormat("DECOY %.0fs", ceilf(decoyTimer)), decoyNode->position.x + 48, decoyNode->position.y + 4, COL_DECOY);
         }
+
+        // Player token: glides between nodes
+        DrawGlow(playerPos, 20.0f, COL_PLAYER, 1.0f);
+        DrawCircleV(playerPos, 20, COL_PLAYER);
+        DrawRing(playerPos, 19.0f, 21.5f, 0, 360, 36, WHITE);
+        DrawUICentered("YOU", playerPos.x, playerPos.y - 8, 12, COL_BG_BOTTOM, true);
 
         // Bots: orange patrolling, red chasing, light blue frozen, pink lured. Bots sharing a node are offset.
         for (size_t i = 0; i < bots.size(); i++) {
@@ -581,7 +709,7 @@ int main() {
             int stacked = 0;
             for (size_t j = 0; j < i; j++) if (bots[j].currentNode == bot.currentNode) stacked++;
 
-            Vector2 pos = bot.currentNode->position;
+            Vector2 pos = bot.drawPosition();
             pos.x += stacked * 14.0f;
 
             Color botColor = COL_BOT_PATROL;
@@ -594,78 +722,136 @@ int main() {
             DrawCircleV(pos, 15, botColor);
             DrawCircleV(pos, 6, COL_BG_BOTTOM); // "eye"
             DrawCircleV(pos, 3, botColor);
-            DrawTag(label, bot.currentNode->position.x + 48, bot.currentNode->position.y - 22 - stacked * 20, botColor);
+            DrawTag(label, pos.x + 48, pos.y - 22 - stacked * 20, botColor);
         }
 
-        // --- HUD: top bar ---
-        Rectangle topBar = {16, 10, SCREEN_W - 32.0f, 70};
-        DrawRectangleRounded(topBar, 0.3f, 8, COL_PANEL);
-        DrawRectangleRoundedLinesEx(topBar, 0.3f, 8, 1.5f, COL_PANEL_EDGE);
+        if (screen == GameScreen::Playing) {
+            // --- HUD: top bar ---
+            Rectangle topBar = {16, 10, SCREEN_W - 32.0f, 70};
+            DrawRectangleRounded(topBar, 0.3f, 8, COL_PANEL);
+            DrawRectangleRoundedLinesEx(topBar, 0.3f, 8, 1.5f, COL_PANEL_EDGE);
 
-        DrawUI("HACKER ESCAPE", 34, 18, 26, COL_ACCENT, true);
-        DrawUI("Click a glowing node to move   |   E: EMP   |   Right-click: decoy   |   R: new map", 34, 52, 14, COL_MUTED);
+            DrawUI("HACKER ESCAPE", 34, 18, 26, COL_ACCENT, true);
+            DrawUI("Click a glowing node to move  |  E: EMP  |  Right-click: decoy  |  R: new map  |  Esc: menu", 34, 52, 13, COL_MUTED);
 
-        if (!bots.empty() && playing) {
-            const AntivirusBot* next = nullptr;
-            for (auto& bot : bots) if (!bot.isFrozen()) { next = &bot; break; }
-            if (next) {
-                Color timerColor = next->isActive ? COL_BOT_CHASE : COL_BOT_PATROL;
-                const char* stateText = next->isActive ? "Bots move in" : "Bots start in";
-                DrawUICentered(TextFormat("%s %.1fs", stateText, next->timeUntilMove()), 790, 16, 22, timerColor, true);
-            } else {
-                DrawUICentered("All bots frozen!", 790, 16, 22, COL_BOT_FROZEN, true);
+            if (!bots.empty() && playing) {
+                const AntivirusBot* next = nullptr;
+                for (auto& bot : bots) if (!bot.isFrozen()) { next = &bot; break; }
+                if (next) {
+                    Color timerColor = next->isActive ? COL_BOT_CHASE : COL_BOT_PATROL;
+                    const char* stateText = next->isActive ? "Bots move in" : "Bots start in";
+                    DrawUICentered(TextFormat("%s %.1fs", stateText, next->timeUntilMove()), 810, 16, 22, timerColor, true);
+                } else {
+                    DrawUICentered("All bots frozen!", 810, 16, 22, COL_BOT_FROZEN, true);
+                }
             }
-        }
-        DrawUICentered(TextFormat("Level %d     Best: %d     Bots: %d", level, bestLevel, (int)bots.size()),
-                       790, 50, 16, COL_TEXT);
+            DrawUICentered(TextFormat("Level %d     Best: %d     Bots: %d", level, bestLevel, (int)bots.size()),
+                           810, 50, 16, COL_TEXT);
 
-        DrawUIRight(network->hasCredentialsCollected ? "Key: Collected" : "Key: Not found",
-                    SCREEN_W - 34, 16, 20, network->hasCredentialsCollected ? COL_KEY : COL_MUTED, true);
-        DrawUIRight(detected ? "A bot is chasing you!" : "Bots can't see you",
-                    SCREEN_W - 34, 50, 16, detected ? COL_DANGER : COL_SUCCESS, detected);
+            DrawUIRight(network->hasCredentialsCollected ? "Key: Collected" : "Key: Not found",
+                        SCREEN_W - 34, 16, 20, network->hasCredentialsCollected ? COL_KEY : COL_MUTED, true);
+            DrawUIRight(detected ? "A bot is chasing you!" : "Bots can't see you",
+                        SCREEN_W - 34, 50, 16, detected ? COL_DANGER : COL_SUCCESS, detected);
 
-        // --- Legend: what each colour means ---
-        struct LegendItem { Color color; const char* text; bool ring; };
-        LegendItem legend[] = {
-            {COL_PLAYER, "You", false}, {COL_ACCENT, "Can move here", true}, {COL_VISITED_EDGE, "Visited", false},
-            {COL_KEY, "Key", false}, {COL_FIREWALL, "Firewall / locked", false}, {COL_EXIT, "Exit", false},
-            {COL_CACHE, "Data Cache (+1 tool)", false}, {COL_BOT_PATROL, "Bot", false}, {COL_BOT_CHASE, "Bot chasing you", false},
-        };
-        float legendW = 0;
-        for (auto& item : legend) legendW += 22 + MeasureUI(item.text, 13).x + 22;
-        float lx = SCREEN_W / 2.0f - legendW / 2;
-        for (auto& item : legend) {
-            if (item.ring) DrawRing({lx + 7, 785}, 4.5f, 7.0f, 0, 360, 24, item.color);
-            else DrawCircleV({lx + 7, 785}, 6.5f, item.color);
-            DrawUI(item.text, lx + 20, 776, 13, COL_MUTED);
-            lx += 22 + MeasureUI(item.text, 13).x + 22;
-        }
+            DrawLegend(776);
 
-        // --- Message bar with tool charges ---
-        Rectangle msgBar = {16, 804, SCREEN_W - 32.0f, 62};
-        DrawRectangleRounded(msgBar, 0.3f, 8, COL_PANEL);
-        DrawRectangleRoundedLinesEx(msgBar, 0.3f, 8, 1.5f, COL_PANEL_EDGE);
-        DrawUI(network->consoleLog, 36, 824, 18, COL_TEXT);
-        std::string decoyText = TextFormat("Decoys: %d", decoyCharges);
-        std::string empText = TextFormat("EMPs: %d", empCharges);
-        DrawUIRight(decoyText, SCREEN_W - 36, 824, 18, COL_DECOY, true);
-        DrawUIRight(empText, SCREEN_W - 56 - MeasureUI(decoyText, 18, true).x, 824, 18, COL_BOT_FROZEN, true);
+            // --- Message bar with tool charges ---
+            Rectangle msgBar = {16, 804, SCREEN_W - 32.0f, 62};
+            DrawRectangleRounded(msgBar, 0.3f, 8, COL_PANEL);
+            DrawRectangleRoundedLinesEx(msgBar, 0.3f, 8, 1.5f, COL_PANEL_EDGE);
+            DrawUI(network->consoleLog, 36, 824, 18, COL_TEXT);
+            std::string decoyText = TextFormat("Decoys: %d", decoyCharges);
+            std::string empText = TextFormat("EMPs: %d", empCharges);
+            DrawUIRight(decoyText, SCREEN_W - 36, 824, 18, COL_DECOY, true);
+            DrawUIRight(empText, SCREEN_W - 56 - MeasureUI(decoyText, 18, true).x, 824, 18, COL_BOT_FROZEN, true);
+            if (sfx.muted) DrawUIRight("Sound off (M)", SCREEN_W - 36, 848, 12, COL_MUTED);
 
-        // --- End-of-level card ---
-        if (network->gameOver || network->gameWon) {
+            // --- End-of-level card ---
+            if (network->gameOver || network->gameWon) {
+                DrawRectangle(0, 0, SCREEN_W, SCREEN_H, Fade(COL_BG_BOTTOM, 0.8f));
+                Color accent = network->gameWon ? COL_EXIT : COL_BOT_CHASE;
+                Rectangle card = {SCREEN_W / 2.0f - 330, 290, 660, 250};
+                DrawRectangleRounded(card, 0.15f, 12, COL_PANEL);
+                DrawRectangleRoundedLinesEx(card, 0.15f, 12, 3.0f, accent);
+                if (network->gameOver) {
+                    DrawUICentered(TextFormat("Caught on Level %d", level), SCREEN_W / 2, 330, 44, accent, true);
+                    DrawUICentered("A bot reached you before you got out.", SCREEN_W / 2, 395, 20, COL_MUTED);
+                    DrawUICentered("Press R to try again on a new map", SCREEN_W / 2, 440, 22, COL_TEXT, true);
+                } else {
+                    DrawUICentered(TextFormat("Level %d complete!", level), SCREEN_W / 2, 320, 44, accent, true);
+                    DrawUICentered(TextFormat("Press Enter for Level %d", level + 1), SCREEN_W / 2, 395, 24, COL_TEXT, true);
+                    DrawUICentered("Press R to replay this level", SCREEN_W / 2, 440, 20, COL_MUTED);
+                }
+                DrawUICentered("Esc: menu", SCREEN_W / 2, 495, 15, COL_MUTED);
+            }
+        } else {
+            // Dim the map behind the menus
             DrawRectangle(0, 0, SCREEN_W, SCREEN_H, Fade(COL_BG_BOTTOM, 0.8f));
-            Color accent = network->gameWon ? COL_EXIT : COL_BOT_CHASE;
-            Rectangle card = {SCREEN_W / 2.0f - 330, 300, 660, 220};
-            DrawRectangleRounded(card, 0.15f, 12, COL_PANEL);
-            DrawRectangleRoundedLinesEx(card, 0.15f, 12, 3.0f, accent);
-            if (network->gameOver) {
-                DrawUICentered(TextFormat("Caught on Level %d", level), SCREEN_W / 2, 345, 44, accent, true);
-                DrawUICentered("A bot reached you before you got out.", SCREEN_W / 2, 410, 20, COL_MUTED);
-                DrawUICentered("Press R to try again on a new map", SCREEN_W / 2, 455, 22, COL_TEXT, true);
+
+            if (screen == GameScreen::Menu) {
+                // Title with a soft glow
+                for (int i = 3; i >= 1; i--) {
+                    DrawUICentered("HACKER ESCAPE", SCREEN_W / 2.0f, 150 - i, 84, Fade(COL_ACCENT, 0.08f), true);
+                    DrawUICentered("HACKER ESCAPE", SCREEN_W / 2.0f, 150 + i, 84, Fade(COL_ACCENT, 0.08f), true);
+                }
+                DrawUICentered("HACKER ESCAPE", SCREEN_W / 2.0f, 150, 84, COL_ACCENT, true);
+                DrawUICentered("Sneak through the network, grab the key and escape before the antivirus catches you.",
+                               SCREEN_W / 2.0f, 255, 20, COL_MUTED);
+
+                float bw = 340, bh = 58, bx = SCREEN_W / 2.0f - bw / 2, by = 320;
+                if (runInProgress) {
+                    if (DrawButton({bx, by, bw, bh}, TextFormat("Resume  (Level %d)", level), mousePos, true)) menuAction = MenuAction::Resume;
+                    by += 72;
+                    if (DrawButton({bx, by, bw, bh}, "New Game", mousePos, false)) menuAction = MenuAction::NewGame;
+                } else {
+                    if (DrawButton({bx, by, bw, bh}, "Play", mousePos, true)) menuAction = MenuAction::Play;
+                }
+                by += 72;
+                if (DrawButton({bx, by, bw, bh}, "How to Play", mousePos, false)) menuAction = MenuAction::HowTo;
+                by += 72;
+                if (DrawButton({bx, by, bw, bh}, sfx.muted ? "Sound: Off" : "Sound: On", mousePos, false)) menuAction = MenuAction::ToggleSound;
+                by += 72;
+                if (DrawButton({bx, by, bw, bh}, "Quit", mousePos, false)) menuAction = MenuAction::Quit;
+
+                DrawUICentered(bestLevel > 0 ? TextFormat("Best level cleared: %d", bestLevel) : "No levels cleared yet - good luck!",
+                               SCREEN_W / 2.0f, by + 90, 18, COL_KEY);
+                DrawUICentered(runInProgress ? "Enter: resume   |   M: mute   |   F11: fullscreen   |   Esc: quit"
+                                             : "Enter: play   |   M: mute   |   F11: fullscreen   |   Esc: quit",
+                               SCREEN_W / 2.0f, 820, 15, COL_MUTED);
             } else {
-                DrawUICentered(TextFormat("Level %d complete!", level), SCREEN_W / 2, 335, 44, accent, true);
-                DrawUICentered(TextFormat("Press Enter for Level %d", level + 1), SCREEN_W / 2, 410, 24, COL_TEXT, true);
-                DrawUICentered("Press R to replay this level", SCREEN_W / 2, 455, 20, COL_MUTED);
+                // --- How to play ---
+                Rectangle card = {130, 40, SCREEN_W - 260.0f, 800};
+                DrawRectangleRounded(card, 0.06f, 12, COL_PANEL);
+                DrawRectangleRoundedLinesEx(card, 0.06f, 12, 1.5f, COL_PANEL_EDGE);
+                DrawUICentered("How to Play", SCREEN_W / 2.0f, 62, 40, COL_ACCENT, true);
+                DrawUICentered("Get from the Gateway to the Exit without a bot landing on you.", SCREEN_W / 2.0f, 118, 20, COL_TEXT);
+
+                struct Section { const char* title; Color color; std::vector<const char*> lines; };
+                std::vector<Section> sections = {
+                    {"1.  Moving", COL_ACCENT, {"Click a glowing (cyan) node to move there.",
+                                                "Only the nodes joined to yours by a bright line glow - those are your moves."}},
+                    {"2.  Key and Firewall", COL_KEY, {"The Firewall's connections are locked (rose).",
+                                                       "Visit the Key Server first - then they turn gold and you can go through."}},
+                    {"3.  Bots", COL_BOT_CHASE, {"Orange bots wander around. Get within 2-3 steps and they turn red and chase you.",
+                                                 "Move far enough away and they lose track of you. If one lands on you, you're caught."}},
+                    {"4.  Tools", COL_CACHE, {"E: EMP - freezes bots within 2 steps of you for 3 seconds.",
+                                              "Right-click a node: Decoy - bots chase it instead of you for 5 seconds.",
+                                              "Violet +1 nodes (Data Caches) give you an extra EMP or Decoy."}},
+                    {"5.  Levels", COL_EXIT, {"Each level has a bigger network and more, faster bots.",
+                                              "R: new map    |    M: mute    |    Esc: menu    |    F11: fullscreen"}},
+                };
+                float y = 170;
+                for (auto& s : sections) {
+                    DrawUI(s.title, 190, y, 22, s.color, true);
+                    y += 32;
+                    for (const char* line : s.lines) {
+                        DrawUI(line, 222, y, 18, COL_TEXT);
+                        y += 26;
+                    }
+                    y += 14;
+                }
+                DrawLegend(y + 6);
+                if (DrawButton({SCREEN_W / 2.0f - 110, 760, 220, 52}, "Back", mousePos, true)) menuAction = MenuAction::Back;
             }
         }
 
@@ -680,8 +866,23 @@ int main() {
                        {offsetX, offsetY, SCREEN_W * scale, SCREEN_H * scale},
                        {0, 0}, 0.0f, WHITE);
         EndDrawing();
+
+        // Apply menu button clicks
+        if (menuAction != MenuAction::None) sfx.play(sfx.click);
+        switch (menuAction) {
+            case MenuAction::Play:
+            case MenuAction::NewGame: newGame(); break;
+            case MenuAction::Resume: screen = GameScreen::Playing; break;
+            case MenuAction::HowTo: screen = GameScreen::HowTo; break;
+            case MenuAction::Back: screen = GameScreen::Menu; break;
+            case MenuAction::ToggleSound: sfx.muted = !sfx.muted; break;
+            case MenuAction::Quit: quitRequested = true; break;
+            case MenuAction::None: break;
+        }
     }
 
+    sfx.unload();
+    CloseAudioDevice();
     UnloadRenderTexture(canvas);
     UnloadFont(fontRegular);
     UnloadFont(fontBold);

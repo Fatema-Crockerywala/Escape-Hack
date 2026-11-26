@@ -12,6 +12,8 @@ The network is visualized as a graph. To escape you need to:
 
 ## How to play
 
+The game opens on a **start menu** (Play, How to Play, Sound on/off, Quit). Press **Esc** during a game to pause and return to it.
+
 1. You start at the **Gateway** (the amber node marked **YOU**).
 2. The nodes you can move to **glow cyan** and are joined to you by a bright line. Click one to move there.
 3. Go to the **Key Server** (marked **KEY**) to pick up the key.
@@ -54,12 +56,16 @@ Your best cleared level is saved between sessions.
 
 | Key | Action |
 |-----|--------|
-| Left click | Move to a glowing (connected) node |
+| Left click | Move to a glowing (connected) node / press menu buttons |
 | Right click | Place a decoy on a node |
 | E | Fire an EMP |
 | Enter / Space | Next level (after winning) |
 | R | New random map on the current level |
+| M | Sound on / off |
+| Esc | Pause and open the menu (on the menu: quit) |
 | F11 | Toggle fullscreen |
+
+You and the bots glide smoothly between nodes, and retro sound effects play for moves, the key, the firewall, EMPs, decoys, being spotted, getting caught and winning. The sounds are generated in code, so there are no audio files.
 
 The window can be resized freely and the game scales to fit. It renders at 2x resolution, so it stays sharp on Retina screens.
 

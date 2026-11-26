@@ -17,6 +17,10 @@ public:
     bool isLured = false;    // true while heading for a decoy
     float frozenTimer = 0.0f; // > 0 while disabled by an EMP
 
+    // Smooth movement: the bot glides from animFrom to its node as animT goes 0 -> 1
+    Vector2 animFrom = {0, 0};
+    float animT = 1.0f;
+
     float initialDelay;
     float moveInterval;
     int detectionRange;
@@ -75,6 +79,19 @@ public:
 
     bool isFrozen() const { return frozenTimer > 0.0f; }
 
+    void tickAnimation(float deltaTime) {
+        float duration = moveInterval * 0.4f < 0.3f ? moveInterval * 0.4f : 0.3f;
+        animT += deltaTime / duration;
+        if (animT > 1.0f) animT = 1.0f;
+    }
+
+    // Where to draw the bot this frame (eased glide between nodes)
+    Vector2 drawPosition() const {
+        float e = animT * animT * (3.0f - 2.0f * animT);
+        Vector2 to = currentNode->position;
+        return {animFrom.x + (to.x - animFrom.x) * e, animFrom.y + (to.y - animFrom.y) * e};
+    }
+
     float timeUntilMove() const {
         float t = (isActive ? moveInterval : initialDelay) - timer;
         return t < 0.0f ? 0.0f : t;
@@ -82,6 +99,8 @@ public:
 
 private:
     void moveTo(Node* next) {
+        animFrom = drawPosition();
+        animT = 0.0f;
         previousNode = currentNode;
         currentNode = next;
     }
