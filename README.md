@@ -1,5 +1,9 @@
 # Hacker Escape
 
+![Hacker Escape gameplay](docs/demo.gif)
+
+**[Watch the full 1-minute gameplay video](docs/demo.mp4)**
+
 You are an ethical hacker trapped inside a corporate network after triggering an alarm.
 
 The network is visualized as a graph. To escape you need to:
