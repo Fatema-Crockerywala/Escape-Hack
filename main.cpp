@@ -10,8 +10,9 @@
 #include "Graph.h"
 #include "Bot.h"
 
-const int SCREEN_W = 1320;
+const int SCREEN_W = 1320;   // Game layout size (all positions use these coordinates)
 const int SCREEN_H = 880;
+const int RENDER_SCALE = 2;  // Draw at 2x so the game is sharp on Retina / high-DPI screens
 const char* SAVE_FILE = "hacker_escape_save.txt";
 
 // --- TOOLS ---
@@ -19,7 +20,37 @@ const float EMP_DURATION = 3.0f;   // Seconds bots stay frozen
 const int EMP_RANGE = 2;           // Hops from the player
 const float DECOY_DURATION = 5.0f; // Seconds a decoy lasts
 const int MAX_CHARGES = 3;         // Max charges per tool
-const float REHACK_TIME = 0.15f;   // Moving back into a node you already hacked is quick
+
+// --- COLOUR PALETTE ---
+// One consistent scheme: cyan = where you can go, amber = you and the key,
+// rose = firewall/locked, emerald = exit, violet = data caches.
+const Color COL_BG_TOP      = GetColor(0x0E1629FF);
+const Color COL_BG_BOTTOM   = GetColor(0x070B16FF);
+const Color COL_GRID        = {148, 163, 184, 12};
+const Color COL_PANEL       = {15, 23, 42, 235};
+const Color COL_PANEL_EDGE  = GetColor(0x1E3A5FFF);
+const Color COL_TEXT        = GetColor(0xE2E8F0FF);
+const Color COL_MUTED       = GetColor(0x94A3B8FF);
+const Color COL_ACCENT      = GetColor(0x22D3EEFF); // Moves you can make
+const Color COL_PLAYER      = GetColor(0xFBBF24FF);
+const Color COL_NODE        = GetColor(0x1E293BFF);
+const Color COL_NODE_EDGE   = GetColor(0x475569FF);
+const Color COL_VISITED     = GetColor(0x1D3557FF);
+const Color COL_VISITED_EDGE= GetColor(0x60A5FAFF);
+const Color COL_KEY         = GetColor(0xFACC15FF);
+const Color COL_FIREWALL    = GetColor(0xF43F5EFF);
+const Color COL_FIREWALL_BG = GetColor(0x4C0519FF);
+const Color COL_EXIT        = GetColor(0x34D399FF);
+const Color COL_EXIT_BG     = GetColor(0x064E3BFF);
+const Color COL_CACHE       = GetColor(0xA78BFAFF);
+const Color COL_CACHE_BG    = GetColor(0x3B0764FF);
+const Color COL_EDGE        = GetColor(0x334155FF);
+const Color COL_BOT_PATROL  = GetColor(0xFB923CFF);
+const Color COL_BOT_CHASE   = GetColor(0xEF4444FF);
+const Color COL_BOT_FROZEN  = GetColor(0x7DD3FCFF);
+const Color COL_DECOY       = GetColor(0xF472B6FF);
+const Color COL_SUCCESS     = GetColor(0x4ADE80FF);
+const Color COL_DANGER      = GetColor(0xF87171FF);
 
 // --- DIFFICULTY SCALING ---
 // Each level makes the network bigger, adds bots, speeds them up and widens their vision.
@@ -64,8 +95,10 @@ Font LoadGameFont(const char* file) {
     std::string paths[] = {std::string(GetApplicationDirectory()) + "fonts/" + file, std::string("fonts/") + file};
     for (const std::string& p : paths) {
         if (FileExists(p.c_str())) {
-            Font f = LoadFontEx(p.c_str(), 64, nullptr, 0);
-            SetTextureFilter(f.texture, TEXTURE_FILTER_BILINEAR);
+            // Load large and use mipmaps so text stays sharp at every size
+            Font f = LoadFontEx(p.c_str(), 128, nullptr, 0);
+            GenTextureMipmaps(&f.texture);
+            SetTextureFilter(f.texture, TEXTURE_FILTER_TRILINEAR);
             return f;
         }
     }
@@ -86,6 +119,31 @@ void DrawUICentered(const std::string& text, float centerX, float y, float size,
 
 void DrawUIRight(const std::string& text, float rightX, float y, float size, Color color, bool bold = false) {
     DrawUI(text, rightX - MeasureUI(text, size, bold).x, y, size, color, bold);
+}
+
+// Soft halo behind a circle
+void DrawGlow(Vector2 center, float radius, Color color, float strength) {
+    for (int i = 1; i <= 4; i++) {
+        DrawCircleV(center, radius + i * 5.0f, Fade(color, 0.07f * strength));
+    }
+}
+
+// Small rounded label used for bot and decoy status
+void DrawTag(const std::string& text, float x, float y, Color color) {
+    Vector2 dim = MeasureUI(text, 13, true);
+    DrawRectangleRounded({x - 6, y - 2, dim.x + 12, dim.y + 4}, 0.5f, 6, COL_PANEL);
+    DrawRectangleRoundedLinesEx({x - 6, y - 2, dim.x + 12, dim.y + 4}, 0.5f, 6, 1.0f, color);
+    DrawUI(text, x, y, 13, color, true);
+}
+
+// Pick a node index in the next column at roughly the same height as index `i`,
+// so connections stay short and don't cut across the screen.
+int NearIndex(int i, int fromSize, int toSize) {
+    if (fromSize == 1) return rand() % toSize; // Single nodes (Gateway, Firewall) can fan out anywhere
+    float rel = i / (float)(fromSize - 1);
+    int center = (int)roundf(rel * (toSize - 1));
+    int j = center + (rand() % 3 - 1);
+    return std::max(0, std::min(toSize - 1, j));
 }
 
 // Procedural Map Generator
@@ -138,14 +196,7 @@ void InitGame(NetworkGraph*& network, std::vector<AntivirusBot>& bots, int level
             else if (col == numCols - 1) name = "Exit Node";
 
             network->addNode(nextId, name, {(float)colX, (float)posY}, isFirewall, false);
-            Node* node = network->nodes.back();
-
-            // How long it takes to break in: ordinary nodes 0.4-0.9s, special nodes longer
-            node->hackTime = 0.4f + (rand() % 6) * 0.1f;
-            if (isFirewall) node->hackTime = 1.5f;
-            if (col == numCols - 1) node->hackTime = 1.0f;
-
-            layers[col].push_back(node);
+            layers[col].push_back(network->nodes.back());
             nextId++;
         }
     }
@@ -154,37 +205,40 @@ void InitGame(NetworkGraph*& network, std::vector<AntivirusBot>& bots, int level
     int keyNodeIndex = rand() % colSizes[1];
     layers[1][keyNodeIndex]->hasCredentials = true;
     layers[1][keyNodeIndex]->name = "Key Server";
-    layers[1][keyNodeIndex]->hackTime = 0.8f;
 
     // --- STEP 4: FORWARD STITCHING (Guarantee a path) ---
     for (int col = 0; col < numCols - 1; col++) {
         bool lockEdge = (col == 1); // Edges hitting the Firewall (Col 2) are locked
+        int fromSize = layers[col].size();
+        int toSize = layers[col + 1].size();
 
-        for (Node* n1 : layers[col]) {
-            Node* n2 = layers[col + 1][rand() % layers[col + 1].size()];
+        for (int i = 0; i < fromSize; i++) {
+            Node* n1 = layers[col][i];
+            Node* n2 = layers[col + 1][NearIndex(i, fromSize, toSize)];
             network->addEdge(n1->id, n2->id, lockEdge);
 
             // Extra forward routes inside the maze give the player choices
             if (col >= firstMaze && col < lastMaze && rand() % 100 < 30) {
-                Node* n3 = layers[col + 1][rand() % layers[col + 1].size()];
+                Node* n3 = layers[col + 1][NearIndex(i, fromSize, toSize)];
                 network->addEdge(n1->id, n3->id);
             }
         }
 
         // Anti-Orphan Check: Ensure every node in the next column has at least one incoming wire
-        for (Node* n2 : layers[col + 1]) {
+        for (int j = 0; j < toSize; j++) {
+            Node* n2 = layers[col + 1][j];
             bool hasIncoming = false;
             for (Edge* e : n2->neighbors) {
                 for (Node* prev : layers[col]) if (e->target == prev) hasIncoming = true;
             }
             if (!hasIncoming) {
-                Node* n1 = layers[col][rand() % layers[col].size()];
+                Node* n1 = layers[col][toSize == 1 ? 0 : NearIndex(j, toSize, fromSize)];
                 network->addEdge(n1->id, n2->id, lockEdge);
             }
         }
     }
 
-    // --- STEP 5: CROSS-LINKING (Create Loops/Jukes) ---
+    // --- STEP 5: CROSS-LINKING (Create Loops/Jukes) between neighbours in the same column ---
     for (int col = firstMaze; col <= lastMaze; col++) {
         for (size_t i = 0; i + 1 < layers[col].size(); i++) {
             if (rand() % 100 < 40) {
@@ -234,16 +288,19 @@ int main() {
 
     // HIGHDPI keeps window sizes in logical points on Retina screens (needed for SetWindowSize on macOS)
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIGHDPI | FLAG_MSAA_4X_HINT);
+    SetTraceLogLevel(LOG_WARNING); // Only print real problems to the terminal
     InitWindow(SCREEN_W, SCREEN_H, "Hacker Escape");
     SetTargetFPS(60);
 
     fontRegular = LoadGameFont("Poppins-Regular.ttf");
     fontBold = LoadGameFont("Poppins-SemiBold.ttf");
 
-    // The game is drawn onto a fixed 1320x880 canvas and scaled to fit the window,
-    // so it works on any screen size, resized windows and fullscreen.
-    RenderTexture2D canvas = LoadRenderTexture(SCREEN_W, SCREEN_H);
+    // The game is drawn onto a canvas at 2x resolution and scaled to fit the window,
+    // so it is sharp on Retina screens and still fits any window size or fullscreen.
+    RenderTexture2D canvas = LoadRenderTexture(SCREEN_W * RENDER_SCALE, SCREEN_H * RENDER_SCALE);
     SetTextureFilter(canvas.texture, TEXTURE_FILTER_BILINEAR);
+    Camera2D canvasCamera = {};
+    canvasCamera.zoom = (float)RENDER_SCALE;
 
     // Shrink the starting window if the monitor is smaller than the game
     int monitor = GetCurrentMonitor();
@@ -265,8 +322,6 @@ int main() {
     NetworkGraph* network = nullptr;
     std::vector<AntivirusBot> bots;
 
-    Node* hackTarget = nullptr;  // Node the player is currently breaking into
-    float hackProgress = 0.0f;   // 0..1
     Node* decoyNode = nullptr;
     float decoyTimer = 0.0f;
     float empEffect = 0.0f;      // Visual pulse after firing an EMP
@@ -281,8 +336,6 @@ int main() {
             decoyCharges = levelStartDecoy;
         }
         InitGame(network, bots, level);
-        hackTarget = nullptr;
-        hackProgress = 0.0f;
         decoyNode = nullptr;
         decoyTimer = 0.0f;
         empEffect = 0.0f;
@@ -300,7 +353,7 @@ int main() {
     while (!WindowShouldClose()) {
         float deltaTime = GetFrameTime();
 
-        // Letterbox the canvas into the window and map the mouse back to canvas coordinates
+        // Letterbox the canvas into the window and map the mouse back to game coordinates
         float scale = std::min(GetScreenWidth() / (float)SCREEN_W, GetScreenHeight() / (float)SCREEN_H);
         float offsetX = (GetScreenWidth() - SCREEN_W * scale) / 2.0f;
         float offsetY = (GetScreenHeight() - SCREEN_H * scale) / 2.0f;
@@ -314,84 +367,18 @@ int main() {
 
         if (!network->gameOver && !network->gameWon) {
 
-            // --- Left click: start hacking into a connected node ---
+            // --- Left click: move to a connected node ---
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                 Node* clicked = nodeAt(mousePos);
-                if (clicked == network->playerNode) {
-                    if (hackTarget) {
-                        hackTarget = nullptr;
-                        network->consoleLog = "Hack cancelled.";
-                    }
-                } else if (clicked && clicked != hackTarget) {
+                if (clicked && clicked != network->playerNode) {
                     MoveCheck check = network->checkMove(clicked);
                     if (check == MoveCheck::NotConnected) {
-                        network->consoleLog = "You can only move to nodes connected to yours (the glowing ones).";
+                        network->consoleLog = "You can only move to the glowing nodes - they are connected to yours.";
                     } else if (check == MoveCheck::LockedNoKey) {
                         network->consoleLog = "This connection is locked. Find the Key Server first.";
-                    } else {
-                        hackTarget = clicked;
-                        hackProgress = 0.0f;
-                        network->consoleLog = "Hacking into " + clicked->name + "...";
-                    }
-                }
-            }
-
-            // --- Right click: place a decoy ---
-            if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
-                Node* clicked = nodeAt(mousePos);
-                if (clicked) {
-                    if (decoyCharges <= 0) {
-                        network->consoleLog = "No decoys left. Hack a Data Cache to get more.";
-                    } else if (clicked == network->playerNode) {
-                        network->consoleLog = "Place the decoy on a different node, away from you.";
-                    } else {
-                        decoyCharges--;
-                        decoyNode = clicked;
-                        decoyTimer = DECOY_DURATION;
-                        for (auto& bot : bots) bot.isLured = false;
-                        network->consoleLog = TextFormat("Decoy placed on %s. Bots will go after it for %d seconds.",
-                                                         clicked->name.c_str(), (int)DECOY_DURATION);
-                    }
-                }
-            }
-
-            // --- E: fire an EMP that freezes nearby bots ---
-            if (IsKeyPressed(KEY_E)) {
-                if (empCharges <= 0) {
-                    network->consoleLog = "No EMPs left. Hack a Data Cache to get more.";
-                } else {
-                    std::vector<int> dist = network->hopDistances(network->playerNode);
-                    int hit = 0;
-                    for (auto& bot : bots) {
-                        int d = dist[bot.currentNode->id];
-                        if (d >= 0 && d <= EMP_RANGE) {
-                            bot.freeze(EMP_DURATION);
-                            hit++;
-                        }
-                    }
-                    if (hit > 0) {
-                        empCharges--;
-                        empEffect = 0.6f;
-                        network->consoleLog = TextFormat("EMP fired! %d bot%s frozen for %d seconds.",
-                                                         hit, hit == 1 ? "" : "s", (int)EMP_DURATION);
-                    } else {
-                        network->consoleLog = TextFormat("No bots within %d steps of you. EMP not used.", EMP_RANGE);
-                    }
-                }
-            }
-
-            // --- Hacking progress ---
-            if (hackTarget) {
-                float needed = hackTarget->hacked ? REHACK_TIME : hackTarget->hackTime;
-                hackProgress += deltaTime / needed;
-                if (hackProgress >= 1.0f) {
-                    Node* target = hackTarget;
-                    hackTarget = nullptr;
-                    hackProgress = 0.0f;
-
-                    if (network->movePlayer(target)) {
-                        if (target->hasCache) {
-                            target->hasCache = false;
+                    } else if (network->movePlayer(clicked)) {
+                        if (clicked->hasCache) {
+                            clicked->hasCache = false;
                             bool giveEmp = (rand() % 2 == 0);
                             if (empCharges >= MAX_CHARGES) giveEmp = false;
                             if (decoyCharges >= MAX_CHARGES) giveEmp = true;
@@ -417,6 +404,50 @@ int main() {
                             bestLevel = level;
                             SaveBestLevel(bestLevel);
                         }
+                    }
+                }
+            }
+
+            // --- Right click: place a decoy ---
+            if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+                Node* clicked = nodeAt(mousePos);
+                if (clicked) {
+                    if (decoyCharges <= 0) {
+                        network->consoleLog = "No decoys left. Visit a Data Cache to get more.";
+                    } else if (clicked == network->playerNode) {
+                        network->consoleLog = "Place the decoy on a different node, away from you.";
+                    } else {
+                        decoyCharges--;
+                        decoyNode = clicked;
+                        decoyTimer = DECOY_DURATION;
+                        for (auto& bot : bots) bot.isLured = false;
+                        network->consoleLog = TextFormat("Decoy placed on %s. Bots will go after it for %d seconds.",
+                                                         clicked->name.c_str(), (int)DECOY_DURATION);
+                    }
+                }
+            }
+
+            // --- E: fire an EMP that freezes nearby bots ---
+            if (IsKeyPressed(KEY_E)) {
+                if (empCharges <= 0) {
+                    network->consoleLog = "No EMPs left. Visit a Data Cache to get more.";
+                } else {
+                    std::vector<int> dist = network->hopDistances(network->playerNode);
+                    int hit = 0;
+                    for (auto& bot : bots) {
+                        int d = dist[bot.currentNode->id];
+                        if (d >= 0 && d <= EMP_RANGE) {
+                            bot.freeze(EMP_DURATION);
+                            hit++;
+                        }
+                    }
+                    if (hit > 0) {
+                        empCharges--;
+                        empEffect = 0.6f;
+                        network->consoleLog = TextFormat("EMP fired! %d bot%s frozen for %d seconds.",
+                                                         hit, hit == 1 ? "" : "s", (int)EMP_DURATION);
+                    } else {
+                        network->consoleLog = TextFormat("No bots within %d steps of you. EMP not used.", EMP_RANGE);
                     }
                 }
             }
@@ -455,117 +486,96 @@ int main() {
         bool detected = false;
         for (auto& bot : bots) if (bot.isChasing) detected = true;
 
-        // --- RENDER GRAPHICS (onto the fixed-size canvas) ---
+        // --- RENDER GRAPHICS (onto the high-resolution canvas, in game coordinates) ---
         BeginTextureMode(canvas);
-        ClearBackground(GetColor(0x111111FF));
+        ClearBackground(COL_BG_BOTTOM);
+        BeginMode2D(canvasCamera);
 
-        // HUD: left
-        DrawUI("HACKER ESCAPE", 30, 14, 28, GREEN, true);
-        DrawUI("Click a glowing node to move   |   E: EMP   |   Right-click: decoy   |   R: new map", 30, 52, 15, LIGHTGRAY);
-
-        // HUD: centre
-        if (!bots.empty() && playing) {
-            const AntivirusBot* next = nullptr;
-            for (auto& bot : bots) if (!bot.isFrozen()) { next = &bot; break; }
-            if (next) {
-                Color timerColor = next->isActive ? RED : ORANGE;
-                const char* stateText = next->isActive ? "Bots move in" : "Bots start in";
-                DrawUICentered(TextFormat("%s %.1fs", stateText, next->timeUntilMove()), 760, 12, 24, timerColor, true);
-            } else {
-                DrawUICentered("All bots frozen!", 760, 12, 24, SKYBLUE, true);
-            }
-        }
-        DrawUICentered(TextFormat("Level %d     Best: %d     Bots: %d", level, bestLevel, (int)bots.size()),
-                       760, 48, 18, SKYBLUE);
-
-        // HUD: right
-        DrawUIRight(network->hasCredentialsCollected ? "Key: Collected" : "Key: Not found",
-                    1290, 14, 22, network->hasCredentialsCollected ? GREEN : RED, true);
-        DrawUIRight(detected ? "A bot is chasing you!" : "Bots can't see you",
-                    1290, 48, 18, detected ? RED : GREEN);
-
-        // Console with tool charges
-        DrawRectangle(30, 810, 1260, 50, BLACK);
-        DrawRectangleLines(30, 810, 1260, 50, DARKGREEN);
-        DrawUI(network->consoleLog, 45, 823, 18, GREEN);
-        DrawUIRight(TextFormat("Decoys: %d", decoyCharges), 1275, 823, 18, PINK, true);
-        DrawUIRight(TextFormat("EMPs: %d", empCharges), 1155, 823, 18, SKYBLUE, true);
-
-        // Edges (the ones touching the player are brighter)
-        for (Node* node : network->nodes) {
-            for (Edge* edge : node->neighbors) {
-                bool touchesPlayer = node == network->playerNode || edge->target == network->playerNode;
-                Color lineColor = edge->locked ? RED : (touchesPlayer && playing ? GREEN : DARKGREEN);
-                DrawLineEx(node->position, edge->target->position, touchesPlayer ? 5.0f : 4.0f, lineColor);
-            }
-        }
+        // Background: soft gradient with a faint grid
+        DrawRectangleGradientV(0, 0, SCREEN_W, SCREEN_H, COL_BG_TOP, COL_BG_BOTTOM);
+        for (int x = 20; x < SCREEN_W; x += 40) DrawLineV({(float)x, 0}, {(float)x, (float)SCREEN_H}, COL_GRID);
+        for (int y = 20; y < SCREEN_H; y += 40) DrawLineV({0, (float)y}, {(float)SCREEN_W, (float)y}, COL_GRID);
 
         float pulse = 0.55f + 0.45f * sinf((float)GetTime() * 5.0f);
+
+        // Edges: faint in the background, bright for the moves available to you right now
+        for (Node* node : network->nodes) {
+            for (Edge* edge : node->neighbors) {
+                if (node->id > edge->target->id) continue; // Each connection is stored twice; draw it once
+                bool touchesPlayer = playing && (node == network->playerNode || edge->target == network->playerNode);
+                if (touchesPlayer) continue; // Drawn on top below
+                Color lineColor = edge->locked ? Fade(COL_FIREWALL, 0.35f) : COL_EDGE;
+                DrawLineEx(node->position, edge->target->position, 2.5f, lineColor);
+            }
+        }
+        if (playing) {
+            for (Edge* edge : network->playerNode->neighbors) {
+                Color lineColor = COL_ACCENT;
+                if (edge->locked) lineColor = network->hasCredentialsCollected ? COL_KEY : COL_FIREWALL;
+                DrawLineEx(network->playerNode->position, edge->target->position, 7.0f, Fade(lineColor, 0.18f));
+                DrawLineEx(network->playerNode->position, edge->target->position, 3.5f, lineColor);
+            }
+        }
 
         // Glowing rings on the nodes the player can move to
         if (playing) {
             for (Edge* edge : network->playerNode->neighbors) {
                 Node* t = edge->target;
-                Color ring = SKYBLUE;
-                if (edge->locked) ring = network->hasCredentialsCollected ? GOLD : RED;
+                Color ring = COL_ACCENT;
+                if (edge->locked) ring = network->hasCredentialsCollected ? COL_KEY : COL_FIREWALL;
                 bool hover = CheckCollisionPointCircle(mousePos, t->position, 28.0f);
-                DrawRing(t->position, 31.0f, hover ? 40.0f : 36.0f, 0, 360, 48, Fade(ring, hover ? 1.0f : pulse));
+                DrawGlow(t->position, 30.0f, ring, hover ? 1.0f : 0.6f);
+                DrawRing(t->position, 32.0f, hover ? 39.0f : 35.0f, 0, 360, 48, Fade(ring, hover ? 1.0f : pulse));
             }
         }
 
         // EMP shockwave
         if (empEffect > 0.0f) {
             float t = 1.0f - empEffect / 0.6f;
-            DrawRing(network->playerNode->position, 30 + t * 220, 36 + t * 220, 0, 360, 72, Fade(SKYBLUE, 1.0f - t));
+            DrawRing(network->playerNode->position, 30 + t * 220, 38 + t * 220, 0, 360, 72, Fade(COL_BOT_FROZEN, 1.0f - t));
         }
 
         // Nodes
         for (Node* node : network->nodes) {
-            Color nodeColor = DARKGRAY;
-            if (node == network->playerNode) nodeColor = GOLD;
-            else if (node->hacked) nodeColor = BLUE;
-            else if (node->hasFirewall) nodeColor = MAROON;
-            else if (node->name == "Exit Node") nodeColor = DARKGREEN;
-            else if (node->hasCache) nodeColor = GetColor(0x1E6F80FF);
+            Color fill = COL_NODE, border = COL_NODE_EDGE;
+            if (node == network->playerNode) { fill = COL_PLAYER; border = WHITE; }
+            else if (node->hasFirewall) { fill = COL_FIREWALL_BG; border = COL_FIREWALL; }
+            else if (node->name == "Exit Node") { fill = COL_EXIT_BG; border = COL_EXIT; }
+            else if (node->hasCredentials) { fill = COL_NODE; border = COL_KEY; }
+            else if (node->hasCache) { fill = COL_CACHE_BG; border = COL_CACHE; }
+            else if (node->hacked) { fill = COL_VISITED; border = COL_VISITED_EDGE; }
 
-            DrawCircleV(node->position, 28, nodeColor);
-            DrawCircleLines(node->position.x, node->position.y, 28.0f, node->hasCache ? SKYBLUE : GREEN);
+            if (node == network->playerNode) DrawGlow(node->position, 28.0f, COL_PLAYER, 1.0f);
+            else if (node->name == "Exit Node") DrawGlow(node->position, 28.0f, COL_EXIT, 0.8f);
+
+            DrawCircleV(node->position, 28, fill);
+            DrawRing(node->position, 26.0f, 29.0f, 0, 360, 48, border);
 
             float labelSize = 15;
             Vector2 labelDim = MeasureUI(node->name, labelSize);
-            DrawRectangle(node->position.x - labelDim.x / 2 - 4, node->position.y + 31, labelDim.x + 8, labelDim.y + 2, GetColor(0x111111FF));
-            DrawUI(node->name, node->position.x - labelDim.x / 2, node->position.y + 32, labelSize, WHITE);
+            Rectangle labelBox = {node->position.x - labelDim.x / 2 - 6, node->position.y + 33, labelDim.x + 12, labelDim.y + 2};
+            DrawRectangleRounded(labelBox, 0.5f, 6, Fade(COL_BG_BOTTOM, 0.85f));
+            DrawUI(node->name, node->position.x - labelDim.x / 2, node->position.y + 34, labelSize, COL_TEXT);
 
-            // Inside the circle: KEY marker and the hack time for nodes you could move to
-            bool reachable = playing && network->checkMove(node) == MoveCheck::Ok;
-            std::string timeText = TextFormat("%.1fs", node->hacked ? REHACK_TIME : node->hackTime);
-            if (node->hasCredentials) {
-                DrawUICentered("KEY", node->position.x, node->position.y - (reachable ? 20 : 11), 16, YELLOW, true);
-                if (reachable) DrawUICentered(timeText, node->position.x, node->position.y, 14, WHITE);
-            } else if (node->hasCache && !reachable) {
-                DrawUICentered("+1", node->position.x, node->position.y - 11, 16, SKYBLUE, true);
-            } else if (reachable) {
-                DrawUICentered(timeText, node->position.x, node->position.y - 10, 15, WHITE, true);
+            if (node == network->playerNode) {
+                DrawUICentered("YOU", node->position.x, node->position.y - 10, 15, COL_BG_BOTTOM, true);
+            } else if (node->hasCredentials) {
+                DrawUICentered("KEY", node->position.x, node->position.y - 11, 16, COL_KEY, true);
+            } else if (node->hasCache) {
+                DrawUICentered("+1", node->position.x, node->position.y - 11, 16, COL_CACHE, true);
+            } else if (node->name == "Exit Node") {
+                DrawUICentered("EXIT", node->position.x, node->position.y - 10, 14, COL_EXIT, true);
             }
-        }
-
-        // Hacking progress ring
-        if (hackTarget && playing) {
-            DrawRing(hackTarget->position, 30.0f, 38.0f, -90.0f, -90.0f + 360.0f * hackProgress, 64, LIME);
         }
 
         // Decoy marker
         if (decoyNode && playing) {
-            DrawRing(decoyNode->position, 42.0f, 46.0f, 0, 360, 48, Fade(PINK, pulse));
+            DrawRing(decoyNode->position, 42.0f, 46.0f, 0, 360, 48, Fade(COL_DECOY, pulse));
             // Tag sits to the right of the node so it never covers the name of the node above
-            std::string tag = TextFormat("DECOY %.0fs", ceilf(decoyTimer));
-            Vector2 dim = MeasureUI(tag, 13, true);
-            float tx = decoyNode->position.x + 50, ty = decoyNode->position.y + 2;
-            DrawRectangle(tx - 3, ty - 1, dim.x + 6, dim.y + 2, GetColor(0x111111FF));
-            DrawUI(tag, tx, ty, 13, PINK, true);
+            DrawTag(TextFormat("DECOY %.0fs", ceilf(decoyTimer)), decoyNode->position.x + 48, decoyNode->position.y + 4, COL_DECOY);
         }
 
-        // Bots: orange patrolling, red chasing, blue frozen, pink lured. Bots sharing a node are offset.
+        // Bots: orange patrolling, red chasing, light blue frozen, pink lured. Bots sharing a node are offset.
         for (size_t i = 0; i < bots.size(); i++) {
             AntivirusBot& bot = bots[i];
             int stacked = 0;
@@ -574,40 +584,99 @@ int main() {
             Vector2 pos = bot.currentNode->position;
             pos.x += stacked * 14.0f;
 
-            Color botColor = ORANGE;
+            Color botColor = COL_BOT_PATROL;
             std::string label = "BOT";
-            if (bot.isFrozen()) { botColor = SKYBLUE; label = TextFormat("FROZEN %.1fs", bot.frozenTimer); }
-            else if (bot.isLured) { botColor = PINK; label = "LURED"; }
-            else if (bot.isChasing) { botColor = RED; label = "CHASING"; }
+            if (bot.isFrozen()) { botColor = COL_BOT_FROZEN; label = TextFormat("FROZEN %.1fs", bot.frozenTimer); }
+            else if (bot.isLured) { botColor = COL_DECOY; label = "LURED"; }
+            else if (bot.isChasing) { botColor = COL_BOT_CHASE; label = "CHASING"; }
 
-            DrawCircleV(pos, 16, botColor);
-            // Tag sits to the right of the node so it never covers the name of the node above
-            Vector2 dim = MeasureUI(label, 13, true);
-            float labelX = bot.currentNode->position.x + 50;
-            float labelY = bot.currentNode->position.y - 20 - stacked * 18;
-            DrawRectangle(labelX - 3, labelY - 1, dim.x + 6, dim.y + 2, GetColor(0x111111FF));
-            DrawUI(label, labelX, labelY, 13, botColor, true);
+            DrawGlow(pos, 15.0f, botColor, bot.isChasing ? 1.0f : 0.6f);
+            DrawCircleV(pos, 15, botColor);
+            DrawCircleV(pos, 6, COL_BG_BOTTOM); // "eye"
+            DrawCircleV(pos, 3, botColor);
+            DrawTag(label, bot.currentNode->position.x + 48, bot.currentNode->position.y - 22 - stacked * 20, botColor);
         }
 
-        // End-of-level overlays
-        if (network->gameOver) {
-            DrawRectangle(0, 0, SCREEN_W, SCREEN_H, Fade(BLACK, 0.85f));
-            DrawUICentered(TextFormat("Caught on Level %d", level), SCREEN_W / 2, 370, 44, RED, true);
-            DrawUICentered("Press R to try again on a new map", SCREEN_W / 2, 440, 22, LIGHTGRAY);
-        } else if (network->gameWon) {
-            DrawRectangle(0, 0, SCREEN_W, SCREEN_H, Fade(BLACK, 0.85f));
-            DrawUICentered(TextFormat("Level %d complete - you escaped!", level), SCREEN_W / 2, 350, 44, GREEN, true);
-            DrawUICentered(TextFormat("Press Enter for Level %d", level + 1), SCREEN_W / 2, 420, 24, WHITE, true);
-            DrawUICentered("Press R to replay this level", SCREEN_W / 2, 460, 20, LIGHTGRAY);
+        // --- HUD: top bar ---
+        Rectangle topBar = {16, 10, SCREEN_W - 32.0f, 70};
+        DrawRectangleRounded(topBar, 0.3f, 8, COL_PANEL);
+        DrawRectangleRoundedLinesEx(topBar, 0.3f, 8, 1.5f, COL_PANEL_EDGE);
+
+        DrawUI("HACKER ESCAPE", 34, 18, 26, COL_ACCENT, true);
+        DrawUI("Click a glowing node to move   |   E: EMP   |   Right-click: decoy   |   R: new map", 34, 52, 14, COL_MUTED);
+
+        if (!bots.empty() && playing) {
+            const AntivirusBot* next = nullptr;
+            for (auto& bot : bots) if (!bot.isFrozen()) { next = &bot; break; }
+            if (next) {
+                Color timerColor = next->isActive ? COL_BOT_CHASE : COL_BOT_PATROL;
+                const char* stateText = next->isActive ? "Bots move in" : "Bots start in";
+                DrawUICentered(TextFormat("%s %.1fs", stateText, next->timeUntilMove()), 790, 16, 22, timerColor, true);
+            } else {
+                DrawUICentered("All bots frozen!", 790, 16, 22, COL_BOT_FROZEN, true);
+            }
+        }
+        DrawUICentered(TextFormat("Level %d     Best: %d     Bots: %d", level, bestLevel, (int)bots.size()),
+                       790, 50, 16, COL_TEXT);
+
+        DrawUIRight(network->hasCredentialsCollected ? "Key: Collected" : "Key: Not found",
+                    SCREEN_W - 34, 16, 20, network->hasCredentialsCollected ? COL_KEY : COL_MUTED, true);
+        DrawUIRight(detected ? "A bot is chasing you!" : "Bots can't see you",
+                    SCREEN_W - 34, 50, 16, detected ? COL_DANGER : COL_SUCCESS, detected);
+
+        // --- Legend: what each colour means ---
+        struct LegendItem { Color color; const char* text; bool ring; };
+        LegendItem legend[] = {
+            {COL_PLAYER, "You", false}, {COL_ACCENT, "Can move here", true}, {COL_VISITED_EDGE, "Visited", false},
+            {COL_KEY, "Key", false}, {COL_FIREWALL, "Firewall / locked", false}, {COL_EXIT, "Exit", false},
+            {COL_CACHE, "Data Cache (+1 tool)", false}, {COL_BOT_PATROL, "Bot", false}, {COL_BOT_CHASE, "Bot chasing you", false},
+        };
+        float legendW = 0;
+        for (auto& item : legend) legendW += 22 + MeasureUI(item.text, 13).x + 22;
+        float lx = SCREEN_W / 2.0f - legendW / 2;
+        for (auto& item : legend) {
+            if (item.ring) DrawRing({lx + 7, 785}, 4.5f, 7.0f, 0, 360, 24, item.color);
+            else DrawCircleV({lx + 7, 785}, 6.5f, item.color);
+            DrawUI(item.text, lx + 20, 776, 13, COL_MUTED);
+            lx += 22 + MeasureUI(item.text, 13).x + 22;
         }
 
+        // --- Message bar with tool charges ---
+        Rectangle msgBar = {16, 804, SCREEN_W - 32.0f, 62};
+        DrawRectangleRounded(msgBar, 0.3f, 8, COL_PANEL);
+        DrawRectangleRoundedLinesEx(msgBar, 0.3f, 8, 1.5f, COL_PANEL_EDGE);
+        DrawUI(network->consoleLog, 36, 824, 18, COL_TEXT);
+        std::string decoyText = TextFormat("Decoys: %d", decoyCharges);
+        std::string empText = TextFormat("EMPs: %d", empCharges);
+        DrawUIRight(decoyText, SCREEN_W - 36, 824, 18, COL_DECOY, true);
+        DrawUIRight(empText, SCREEN_W - 56 - MeasureUI(decoyText, 18, true).x, 824, 18, COL_BOT_FROZEN, true);
+
+        // --- End-of-level card ---
+        if (network->gameOver || network->gameWon) {
+            DrawRectangle(0, 0, SCREEN_W, SCREEN_H, Fade(COL_BG_BOTTOM, 0.8f));
+            Color accent = network->gameWon ? COL_EXIT : COL_BOT_CHASE;
+            Rectangle card = {SCREEN_W / 2.0f - 330, 300, 660, 220};
+            DrawRectangleRounded(card, 0.15f, 12, COL_PANEL);
+            DrawRectangleRoundedLinesEx(card, 0.15f, 12, 3.0f, accent);
+            if (network->gameOver) {
+                DrawUICentered(TextFormat("Caught on Level %d", level), SCREEN_W / 2, 345, 44, accent, true);
+                DrawUICentered("A bot reached you before you got out.", SCREEN_W / 2, 410, 20, COL_MUTED);
+                DrawUICentered("Press R to try again on a new map", SCREEN_W / 2, 455, 22, COL_TEXT, true);
+            } else {
+                DrawUICentered(TextFormat("Level %d complete!", level), SCREEN_W / 2, 335, 44, accent, true);
+                DrawUICentered(TextFormat("Press Enter for Level %d", level + 1), SCREEN_W / 2, 410, 24, COL_TEXT, true);
+                DrawUICentered("Press R to replay this level", SCREEN_W / 2, 455, 20, COL_MUTED);
+            }
+        }
+
+        EndMode2D();
         EndTextureMode();
 
         // Draw the canvas scaled into the window (render textures are stored upside down)
         BeginDrawing();
         ClearBackground(BLACK);
         DrawTexturePro(canvas.texture,
-                       {0, 0, (float)SCREEN_W, -(float)SCREEN_H},
+                       {0, 0, (float)canvas.texture.width, -(float)canvas.texture.height},
                        {offsetX, offsetY, SCREEN_W * scale, SCREEN_H * scale},
                        {0, 0}, 0.0f, WHITE);
         EndDrawing();
